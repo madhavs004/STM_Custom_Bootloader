@@ -1,0 +1,11 @@
+../bootloader/src/bootloader.c:23:6:bootloader_main	2
+../bootloader/src/bootloader.c:43:13:jump_to_user_app	1
+../bootloader/src/bootloader.c:51:13:print	4
+../bootloader/src/bootloader.c:73:10:get_sector	9
+../bootloader/src/bootloader.c:92:6:erase_sectors_for_user_app	3
+../bootloader/src/bootloader.c:128:6:save_bootloader_config	2
+../bootloader/src/bootloader.c:162:22:load_bootloader_config	1
+../bootloader/src/bootloader.c:172:13:uart_send_data	4
+../bootloader/src/bootloader.c:186:13:sendFrame	1
+../bootloader/src/bootloader.c:196:6:bootloader_USART2_callback	3
+../bootloader/src/bootloader.c:214:13:parse_frame	4
