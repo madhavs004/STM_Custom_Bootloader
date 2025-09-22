@@ -1,41 +1,57 @@
 #include "bootloader.h"
 
 #define USER_APPLICATION ((0x08020000) + 4)
+uint32_t start_address = 0x08020000;
 #define CONFIG_FLASH_SECTOR   FLASH_SECTOR_4
 #define CONFIG_FLASH_ADDRESS  0x08010000
 
 uint8_t bytes_buff[sizeof(frame_format_t)] = {0};
 frame_format_t receivedFrame;
 static bool parse = false;
-bootloader_state bootloader_current_state = STATE_IDLE
+bootloader_state bootloader_curr ent_state = STATE_IDLE;
 frame_format_t ackFrame;
 frame_format_t nackFrame;
+frame_format_t (*bootloader_state_functions[3])(void);
+
+
 //volatile uint32_t *myHexWord = (volatile uint32_t *)SECTOR_6;
 
-//prototypes
+//---------------------------FUNCTION PROTOTYPES-----------------------------------
+
 static void print(char *msg, ...);
 static void jump_to_user_app(void);
 void save_bootloader_config(bootloader_config_t *cfg);
 bootloader_config_t* load_bootloader_config(void);
 static void uart_send_data(uint8_t *data, uint16_t len);
 static bool parse_frame(void);
-void boootloader_USART2_callback(uint8_t data );
 void bootloaderInit(void);
 frame_format_t idle_state_func(void);
-static void reset_recevied_frame(void);
+static void reset_received_frame(void);
 static void set_bl_state(bootloader_state state);
 static void sendFrame(frame_format_t *frame);
+void erase_sectors_for_user_app(uint32_t app_start_address, uint32_t app_size);
+uint32_t get_sector(uint32_t address);
+frame_format_t updating_state_func(void);
+static void write_payload(void);
+static void reset_received_frame(void);
+void erase_sector(void);
+
+
+//-------------------------------------------------------------------
+
 
 
 void bootloader_main(void){
+	USART2->CR1 |= USART_CR1_RXNEIE;
+	bootloaderInit();
 	uint32_t curr_time = HAL_GetTick();	//current timestamp
 	bootloader_state_functions[STATE_IDLE] = idle_state_func;
-	bootloader_state_functions[STATE_START_UPDATE] = start_update_state_func;
-	bootloader_state_functions[STATE_UPDATING] = updating_state_func;
+	// bootloader_state_functions[STATE_START_UPDATE] = start_update_state_func;
+	bootloader_state_functions[STATE_UPDATING]= updating_state_func;
 
 	while(1){
-		print("TIME : %d\r\n" , HAL_GetTick());
-		if((HAL_GetTick()- curr_time) > 5000){
+		(*bootloader_state_functions[bootloader_current_state])();
+		if(((HAL_GetTick()- curr_time) > 5000) && (bootloader_current_state == STATE_IDLE)){
 			jump_to_user_app();
 		}
 	}
@@ -60,7 +76,7 @@ void bootloaderInit(void)
 
 	// create the NACK frame
 	nackFrame.start_of_frame = BL_START_OF_FRAME;
-	nackFrame.frame_id = 0x45634AED;
+	nackFrame.frame_id = BL_NACK_FRAME;
 	nackFrame.payload_len = (uint16_t)65535;
 	nackFrame.crc32 = 0xffffffff; // TODO:
 	nackFrame.end_of_frame = BL_END_OF_FRAME;
@@ -82,23 +98,76 @@ frame_format_t idle_state_func(void)
 		{
 		case BL_START_UPDATE:
 			set_bl_state(STATE_UPDATING);
-			reset_recevied_frame();
+			reset_received_frame();
 			sendFrame(&ackFrame);
 			break;
 
 		// only states above are valid to switch out of idle state
 		default:
 			set_bl_state(STATE_IDLE);
-			reset_recevied_frame();
+			reset_received_frame();
 		}
 	}
 	//return (frame_format_t)0;
 	return ackFrame;
 }
 
+
+//-------------------------------------------------------------------
+
+
+frame_format_t updating_state_func(void)
+{
+	// once we are updating for sure
+	// we can go ahead and erase the required sectors only once
+	static bool erased = false;
+	if (parse_frame())
+	{
+		if (receivedFrame.frame_id == BL_PAYLOAD)
+		{
+			if (!erased) // only do this once
+			{
+				erase_sector();
+				erased = true;
+			}
+			write_payload();
+			// reset received frame
+			//reset_recevied_frame();
+			// send ack frame
+			sendFrame(&ackFrame);
+		}
+		else if (receivedFrame.frame_id == BL_UPDATE_DONE)
+		{
+			jump_to_user_app();
+		}
+		// TODO: hanlde any unexpected frame
+		// erase sector again
+	}
+
+	return ackFrame;
+}
+
+
 //---------------------------------------------------------------------------------------------
 
-static void reset_recevied_frame(void)
+
+static void write_payload(void){
+	HAL_FLASH_Unlock();
+	//TODO : Add this to a config.h file
+	for(int i=0; i<16; i+=4){
+		uint32_t *val = (uint32_t *) &receivedFrame.payload[i];
+		HAL_FLASH_Program(FLASH_TYPEPROGRAM_WORD , start_address , *val);
+		start_address +=4;
+	}
+	HAL_FLASH_Unlock();
+
+	reset_received_frame();
+}
+
+
+//---------------------------------------------------------------------------------------------
+
+static void reset_received_frame(void)
 {
 	receivedFrame.start_of_frame = 0;
 	receivedFrame.frame_id = 0;
@@ -110,7 +179,6 @@ static void reset_recevied_frame(void)
 		receivedFrame.payload[i] = 0;
 	}
 }
-
 
 //---------------------------------------------------------------------------------------------
 
@@ -145,6 +213,24 @@ static void print(char *msg, ...)
 		;
 }
 
+
+//---------------------------------------------------------------------------------------------
+
+
+
+void erase_sector(void)
+{
+	FLASH_EraseInitTypeDef erase;
+	erase.TypeErase = FLASH_TYPEERASE_SECTORS;
+	erase.NbSectors = 1;
+	erase.Sector = FLASH_SECTOR_5;
+	erase.VoltageRange = FLASH_VOLTAGE_RANGE_3;
+	uint32_t err = 0;
+
+	HAL_FLASH_Unlock();
+	HAL_FLASHEx_Erase(&erase, &err);
+	HAL_FLASH_Lock();
+}
 
 //---------------------------------------------------------------------------------------------
 

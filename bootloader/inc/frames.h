@@ -57,11 +57,11 @@ typedef enum bootloader_state{
 	STATE_UPDATING
 }bootloader_state;
 
-typdef enum{
+typedef enum{
 	BL_STATUS_OK = 0,
 	BL_STATUS_ERR
 }bl_status;
 
-frame_format_t(* bootloader_state_sunctions[3])(void);
+extern frame_format_t(* bootloader_state_functions[3])(void);
 
 #endif

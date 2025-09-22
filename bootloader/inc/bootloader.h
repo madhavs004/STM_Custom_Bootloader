@@ -10,5 +10,6 @@
 #include "stdint.h"
 #include "stdbool.h"
 void bootloader_main(void);
+void bootloader_USART2_callback(uint8_t data);
 
 #endif
