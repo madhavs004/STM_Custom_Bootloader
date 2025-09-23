@@ -8,10 +8,13 @@ uint32_t start_address = 0x08020000;
 uint8_t bytes_buff[sizeof(frame_format_t)] = {0};
 frame_format_t receivedFrame;
 static bool parse = false;
-bootloader_state bootloader_curr ent_state = STATE_IDLE;
+bootloader_state bootloader_current_state = STATE_IDLE;
 frame_format_t ackFrame;
 frame_format_t nackFrame;
 frame_format_t (*bootloader_state_functions[3])(void);
+fw_header_t fw_header;  // Global struct to store firmware info from BL_HEADER
+extern CRC_HandleTypeDef hcrc;
+
 
 
 //volatile uint32_t *myHexWord = (volatile uint32_t *)SECTOR_6;
@@ -67,7 +70,7 @@ void bootloaderInit(void)
 	ackFrame.start_of_frame = BL_START_OF_FRAME;
 	ackFrame.frame_id = BL_ACK_FRAME;
 	ackFrame.payload_len = (uint16_t)65535;
-	ackFrame.crc32 = 0xffffffff; // TODO:
+	ackFrame.crc32 = HAL_CRC_Calculate(&hcrc, (uint32_t*)ackFrame.payload, PAYLOAD_LEN / 4);
 	ackFrame.end_of_frame = BL_END_OF_FRAME;
 	for (int i = 0; i < PAYLOAD_LEN; i++)
 	{
@@ -78,7 +81,7 @@ void bootloaderInit(void)
 	nackFrame.start_of_frame = BL_START_OF_FRAME;
 	nackFrame.frame_id = BL_NACK_FRAME;
 	nackFrame.payload_len = (uint16_t)65535;
-	nackFrame.crc32 = 0xffffffff; // TODO:
+	nackFrame.crc32 = HAL_CRC_Calculate(&hcrc, (uint32_t*)nackFrame.payload, PAYLOAD_LEN / 4);
 	nackFrame.end_of_frame = BL_END_OF_FRAME;
 	for (int i = 0; i < PAYLOAD_LEN; i++)
 	{
@@ -118,34 +121,52 @@ frame_format_t idle_state_func(void)
 
 frame_format_t updating_state_func(void)
 {
-	// once we are updating for sure
-	// we can go ahead and erase the required sectors only once
-	static bool erased = false;
-	if (parse_frame())
-	{
-		if (receivedFrame.frame_id == BL_PAYLOAD)
-		{
-			if (!erased) // only do this once
-			{
-				erase_sector();
-				erased = true;
-			}
-			write_payload();
-			// reset received frame
-			//reset_recevied_frame();
-			// send ack frame
-			sendFrame(&ackFrame);
-		}
-		else if (receivedFrame.frame_id == BL_UPDATE_DONE)
-		{
-			jump_to_user_app();
-		}
-		// TODO: hanlde any unexpected frame
-		// erase sector again
-	}
+    // Once we are updating for sure, we erase required sectors only once
+    static bool erased = false;
 
-	return ackFrame;
+    if (parse_frame())
+    {
+        switch (receivedFrame.frame_id)
+        {
+        case BL_PAYLOAD:
+            if (!erased) // only erase once at the beginning
+            {
+                erase_sector();
+                erased = true;
+            }
+            write_payload();
+            sendFrame(&ackFrame);
+            break;
+
+        case BL_UPDATE_DONE:
+
+            sendFrame(&ackFrame);
+            jump_to_user_app();    //immediately jump to user app. after update is complete hehe
+            break;
+
+        case BL_HEADER:
+
+            memcpy(&fw_header, receivedFrame.payload, sizeof(fw_header));
+            sendFrame(&ackFrame);
+            break;
+
+        case BL_STATUS_CHECK:
+
+        	sendFrame(&ackFrame);
+            break;
+
+        default:
+
+            sendFrame(&nackFrame);  // reject unknown/invalid frame
+            break;
+        }
+
+        reset_received_frame();
+    }
+
+    return ackFrame;
 }
+
 
 
 //---------------------------------------------------------------------------------------------
@@ -389,8 +410,12 @@ static bool parse_frame(void)
 		// the type of frame we get will dictate what the next state should be
 		if (receivedFrame.start_of_frame == BL_START_OF_FRAME && receivedFrame.end_of_frame == BL_END_OF_FRAME)
 		{
-			// TODO: check CRC
-			// if frame is valid
+			//CRC checking
+			uint32_t calc_crc = HAL_CRC_Calculate(&hcrc, (uint32_t*)receivedFrame.payload, PAYLOAD_LEN/4);
+			if (calc_crc != receivedFrame.crc32) {
+				sendFrame(&nackFrame);
+				return false; // corrupted frame
+			}
 			return true;
 		}
 	}

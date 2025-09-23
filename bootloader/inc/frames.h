@@ -49,6 +49,10 @@ typedef struct __attribute__((packed , aligned(4)))
     uint16_t reserved;         // Padding / reserved for future use
 } bootloader_config_t;
 
+typedef struct {
+    uint32_t fw_size;     // Total firmware size in bytes
+    uint32_t fw_version;  // Firmware version number
+} fw_header_t;
 
 //states
 typedef enum bootloader_state{
