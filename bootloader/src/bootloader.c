@@ -38,6 +38,7 @@ frame_format_t updating_state_func(void);
 static void write_payload(void);
 static void reset_received_frame(void);
 void erase_sector(void);
+void finalizeFrameCRC(frame_format_t *frame);
 
 
 //-------------------------------------------------------------------
@@ -70,7 +71,6 @@ void bootloaderInit(void)
 	ackFrame.start_of_frame = BL_START_OF_FRAME;
 	ackFrame.frame_id = BL_ACK_FRAME;
 	ackFrame.payload_len = (uint16_t)65535;
-	ackFrame.crc32 = HAL_CRC_Calculate(&hcrc, (uint32_t*)ackFrame.payload, PAYLOAD_LEN / 4);
 	ackFrame.end_of_frame = BL_END_OF_FRAME;
 	for (int i = 0; i < PAYLOAD_LEN; i++)
 	{
@@ -81,7 +81,6 @@ void bootloaderInit(void)
 	nackFrame.start_of_frame = BL_START_OF_FRAME;
 	nackFrame.frame_id = BL_NACK_FRAME;
 	nackFrame.payload_len = (uint16_t)65535;
-	nackFrame.crc32 = HAL_CRC_Calculate(&hcrc, (uint32_t*)nackFrame.payload, PAYLOAD_LEN / 4);
 	nackFrame.end_of_frame = BL_END_OF_FRAME;
 	for (int i = 0; i < PAYLOAD_LEN; i++)
 	{
@@ -90,6 +89,12 @@ void bootloaderInit(void)
 }
 
 
+//-------------------------------------------------------------------
+
+
+void finalizeFrameCRC(frame_format_t *frame){
+	frame->crc32 = HAL_CRC_Calculate(&hcrc,   (uint32_t*)frame->payload, frame->len / 4);
+}
 //-------------------------------------------------------------------
 
 frame_format_t idle_state_func(void)
@@ -372,6 +377,7 @@ static void uart_send_data(uint8_t *data, uint16_t len){
 static void sendFrame(frame_format_t *frame){
 	uint8_t * temp = NULL;
 	temp = (uint8_t *)frame;
+	finalizeFrameCRC(frame);
 	uart_send_data(temp, sizeof(frame));
 }
 
