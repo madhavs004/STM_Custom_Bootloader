@@ -179,13 +179,17 @@ frame_format_t updating_state_func(void)
 
 static void write_payload(void){
 	HAL_FLASH_Unlock();
-	//TODO : Add this to a config.h file
 	for(int i=0; i<16; i+=4){
 		uint32_t *val = (uint32_t *) &receivedFrame.payload[i];
 		HAL_FLASH_Program(FLASH_TYPEPROGRAM_WORD , start_address , *val);
+		if (*(uint32_t*)start_address != *val) {
+            print("Flash write verification failed at 0x%08lx\r\n", start_address);
+            sendFrame(&nackFrame);
+            break;
+        }
 		start_address +=4;
 	}
-	HAL_FLASH_Unlock();
+	HAL_FLASH_Lock();
 
 	reset_received_frame();
 }

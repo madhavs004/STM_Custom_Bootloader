@@ -209,8 +209,14 @@ void USART2_IRQHandler(void)
   HAL_UART_IRQHandler(&huart2);
   /* USER CODE BEGIN USART2_IRQn 1 */
   if(USART2->SR & USART_SR_RXNE){
-	  uint8_t data = (uint8_t)(USART2->DR & 0XFF);
-	  bootloader_USART2_callback(data);
+	  if (USART2->SR & (USART_SR_ORE | USART_SR_FE | USART_SR_PE)) {
+      bytes_received_count = 0;
+      memset(bytes_buff, 0, sizeof(bytes_buff));
+    }
+    else {
+      uint8_t data = (uint8_t)(USART2->DR & 0XFF);
+      bootloader_USART2_callback(data);
+    }
   }
   /* USER CODE END USART2_IRQn 1 */
 }
