@@ -1,11 +1,20 @@
 #include "bootloader.h"
+#include <string.h>
 
-#define USER_APPLICATION ((0x08020000) + 4)
-uint32_t start_address = 0x08020000;
+/* Slot layout: primary on sector 5 (0x08020000), secondary on sector 7 (0x08060000)
+	Each of sector 5/6/7 is 128KB on STM32F411/STM32F4 series used here. */
+#define PRIMARY_APP_ADDRESS   0x08020000u
+#define PRIMARY_SLOT_SIZE     (256u * 1024u) /* sectors 5 + 6 = 256KB */
+#define SECONDARY_APP_ADDRESS 0x08060000u
+#define SECONDARY_SLOT_SIZE   (128u * 1024u)
+#define USER_APPLICATION ((PRIMARY_APP_ADDRESS) + 4)
+
+uint32_t start_address = PRIMARY_APP_ADDRESS; /* default write pointer (primary) */
 #define CONFIG_FLASH_SECTOR   FLASH_SECTOR_4
 #define CONFIG_FLASH_ADDRESS  0x08010000
 
 uint8_t bytes_buff[sizeof(frame_format_t)] = {0};
+uint8_t bytes_received_count = 0;
 frame_format_t receivedFrame;
 static bool parse = false;
 bootloader_state bootloader_current_state = STATE_IDLE;
@@ -40,15 +49,27 @@ static void reset_received_frame(void);
 void erase_sector(void);
 void finalizeFrameCRC(frame_format_t *frame);
 
+/* Menu helpers */
+static void show_boot_menu(uint32_t timeout_ms);
+static void display_slot_info(uint8_t slot);
+static bool read_fw_header_from_flash(uint32_t addr, fw_header_t *out);
+
 
 //-------------------------------------------------------------------
 
 
 
+
 void bootloader_main(void){
-	USART2->CR1 |= USART_CR1_RXNEIE;
 	bootloaderInit();
-	uint32_t curr_time = HAL_GetTick();	//current timestamp
+
+	/* Show boot menu for 5 seconds before enabling UART RX handling */
+	show_boot_menu(5000);
+
+	/* enable UART RX interrupt for normal bootloader operation */
+	USART2->CR1 |= USART_CR1_RXNEIE;
+
+	uint32_t curr_time = HAL_GetTick();    //current timestamp
 	bootloader_state_functions[STATE_IDLE] = idle_state_func;
 	// bootloader_state_functions[STATE_START_UPDATE] = start_update_state_func;
 	bootloader_state_functions[STATE_UPDATING]= updating_state_func;
@@ -93,7 +114,7 @@ void bootloaderInit(void)
 
 
 void finalizeFrameCRC(frame_format_t *frame){
-	frame->crc32 = HAL_CRC_Calculate(&hcrc,   (uint32_t*)frame->payload, frame->len / 4);
+	frame->crc32 = HAL_CRC_Calculate(&hcrc,   (uint32_t*)frame->payload, frame->payload_len / 4);
 }
 //-------------------------------------------------------------------
 
@@ -133,15 +154,22 @@ frame_format_t updating_state_func(void)
     {
         switch (receivedFrame.frame_id)
         {
-        case BL_PAYLOAD:
-            if (!erased) // only erase once at the beginning
-            {
-                erase_sector();
-                erased = true;
-            }
-            write_payload();
-            sendFrame(&ackFrame);
-            break;
+		case BL_PAYLOAD:
+			if (!erased) // only erase once at the beginning
+			{
+				/* Determine app size to erase. If a header was previously received use it,
+				   otherwise fall back to the full slot size for the current start_address. */
+				uint32_t app_size = fw_header.fw_size;
+				uint32_t slot_max = (start_address == PRIMARY_APP_ADDRESS) ? PRIMARY_SLOT_SIZE : SECONDARY_SLOT_SIZE;
+				if (app_size == 0 || app_size == 0xFFFFFFFFu || app_size > slot_max) {
+					app_size = slot_max;
+				}
+				erase_sectors_for_user_app(start_address, app_size);
+				erased = true;
+			}
+			write_payload();
+			sendFrame(&ackFrame);
+			break;
 
         case BL_UPDATE_DONE:
 
@@ -385,12 +413,119 @@ static void sendFrame(frame_format_t *frame){
 	uart_send_data(temp, sizeof(frame));
 }
 
+//--------------------------------------------------------------------------------------------
+
+static void show_boot_menu(uint32_t timeout_ms)
+{
+	uint32_t start = HAL_GetTick();
+
+	/* Disable RXNE interrupt so menu input won't be pulled into the frame buffer */
+	USART2->CR1 &= ~USART_CR1_RXNEIE;
+
+	print("\r\n--- Bootloader Menu (%lu ms) ---\r\n", timeout_ms);
+	print("1: Primary firmware (press 1 to show info)\r\n");
+	print("2: Secondary firmware (press 2 to show info)\r\n");
+	print("3: Select primary slot as upload target\r\n");
+	print("4: Select secondary slot as upload target\r\n");
+	print("Press any other key to continue immediately.\r\n\r\n");
+
+	while ((HAL_GetTick() - start) < timeout_ms)
+	{
+		if (USART2->SR & USART_SR_RXNE)
+		{
+			uint8_t c = (uint8_t)(USART2->DR & 0xFF);
+			if (c == '1' || c == '2')
+			{
+				display_slot_info((uint8_t)(c - '0'));
+			}
+			else if (c == '3' || c == '4')
+			{
+				/* set upload target */
+				if (c == '3') {
+					start_address = PRIMARY_APP_ADDRESS;
+					memset(&fw_header, 0xFF, sizeof(fw_header));
+					print("Upload target set to PRIMARY (0x%08lX). Send BL_START_UPDATE to begin.\r\n", start_address);
+				} else {
+					start_address = SECONDARY_APP_ADDRESS;
+					memset(&fw_header, 0xFF, sizeof(fw_header));
+					print("Upload target set to SECONDARY (0x%08lX). Send BL_START_UPDATE to begin.\r\n", start_address);
+				}
+				/* continue menu */
+			}
+			else
+			{
+				break;
+			}
+		}
+		HAL_Delay(10);
+	}
+
+	print("Exiting boot menu\r\n\r\n");
+
+	/* Re-enable RXNE interrupt for normal bootloader operation */
+	USART2->CR1 |= USART_CR1_RXNEIE;
+}
+
+//--------------------------------------------------------------------------------------------
+
+
+static void display_slot_info(uint8_t slot)
+{
+	uint32_t addr = 0;
+	uint32_t size = 0;
+	fw_header_t header;
+
+	if (slot == 1) {
+		addr = PRIMARY_APP_ADDRESS;
+		size = PRIMARY_SLOT_SIZE;
+		print("Primary slot:\r\n");
+	} else if (slot == 2) {
+		addr = SECONDARY_APP_ADDRESS;
+		size = SECONDARY_SLOT_SIZE;
+		print("Secondary slot:\r\n");
+	} else {
+		print("Unknown slot %d\r\n", slot);
+		return;
+	}
+
+	print("  Start Address: 0x%08lX\r\n", addr);
+	print("  Max Size: %lu bytes\r\n", size);
+
+	if (read_fw_header_from_flash(addr, &header)) {
+		print("  Stored FW - version: 0x%08lX, size: %lu bytes\r\n", header.fw_version, header.fw_size);
+	} else {
+		print("  No valid firmware header found in this slot\r\n");
+	}
+	print("\r\n");
+}
+
+/* Try to read an fw_header_t from flash at `addr`. Returns true if header looks valid. */
+static bool read_fw_header_from_flash(uint32_t addr, fw_header_t *out)
+{
+	if (out == NULL) return false;
+
+	fw_header_t *p = (fw_header_t *)addr;
+
+	/* Basic validity checks: not erased and size within slot limits */
+	if (p->fw_size == 0xFFFFFFFFu || p->fw_version == 0xFFFFFFFFu) {
+		return false;
+	}
+
+	/* Check fw_size against known slots (allow either slot size) */
+	if (p->fw_size == 0 || p->fw_size > PRIMARY_SLOT_SIZE) {
+		/* too big to be valid for either slot */
+		return false;
+	}
+
+	memcpy(out, p, sizeof(fw_header_t));
+	return true;
+}
+
 
 //--------------------------------------------------------------------------------------------
 
 
 void bootloader_USART2_callback(uint8_t data ){
-	static uint8_t bytes_received_count = 0;
 
 	//fill buffer until we have enough bytes to asseble a frame
 	if(bytes_received_count <= sizeof(frame_format_t)){
