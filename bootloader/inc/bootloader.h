@@ -13,6 +13,6 @@ void bootloader_main(void);
 void bootloader_USART2_callback(uint8_t data);
 
 extern uint8_t bytes_buff[sizeof(frame_format_t)];
-extern uint8_t bytes_received_count;
+extern volatile uint8_t bytes_received_count;
 
 #endif

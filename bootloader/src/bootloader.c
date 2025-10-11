@@ -14,9 +14,10 @@ uint32_t start_address = PRIMARY_APP_ADDRESS; /* default write pointer (primary)
 #define CONFIG_FLASH_ADDRESS  0x08010000
 
 uint8_t bytes_buff[sizeof(frame_format_t)] = {0};
-uint8_t bytes_received_count = 0;
+volatile uint8_t bytes_received_count = 0;
 frame_format_t receivedFrame;
-static bool parse = false;
+volatile static bool parse = false;
+const size_t FRAME_SIZE = sizeof(frame_format_t);
 bootloader_state bootloader_current_state = STATE_IDLE;
 frame_format_t ackFrame;
 frame_format_t nackFrame;
@@ -91,7 +92,7 @@ void bootloaderInit(void)
 	// create the ACK frame
 	ackFrame.start_of_frame = BL_START_OF_FRAME;
 	ackFrame.frame_id = BL_ACK_FRAME;
-	ackFrame.payload_len = (uint16_t)65535;
+	ackFrame.payload_len = PAYLOAD_LEN;
 	ackFrame.end_of_frame = BL_END_OF_FRAME;
 	for (int i = 0; i < PAYLOAD_LEN; i++)
 	{
@@ -101,7 +102,7 @@ void bootloaderInit(void)
 	// create the NACK frame
 	nackFrame.start_of_frame = BL_START_OF_FRAME;
 	nackFrame.frame_id = BL_NACK_FRAME;
-	nackFrame.payload_len = (uint16_t)65535;
+	nackFrame.payload_len = PAYLOAD_LEN;
 	nackFrame.end_of_frame = BL_END_OF_FRAME;
 	for (int i = 0; i < PAYLOAD_LEN; i++)
 	{
@@ -437,6 +438,8 @@ static void show_boot_menu(uint32_t timeout_ms)
 			if (c == '1' || c == '2')
 			{
 				display_slot_info((uint8_t)(c - '0'));
+				/* restart the menu timer after returning from info view */
+				start = HAL_GetTick();
 			}
 			else if (c == '3' || c == '4')
 			{
@@ -450,7 +453,8 @@ static void show_boot_menu(uint32_t timeout_ms)
 					memset(&fw_header, 0xFF, sizeof(fw_header));
 					print("Upload target set to SECONDARY (0x%08lX). Send BL_START_UPDATE to begin.\r\n", start_address);
 				}
-				/* continue menu */
+				/* restart the menu timer after setting upload target and continue menu */
+				start = HAL_GetTick();
 			}
 			else
 			{
@@ -497,23 +501,29 @@ static void display_slot_info(uint8_t slot)
 		print("  No valid firmware header found in this slot\r\n");
 	}
 	print("\r\n");
+	/* Prompt user to press any key to return to the menu and block until keypress */
+	print("Press any key to return to the menu...\r\n");
+	/* Wait for a character on USART2 (RXNE) while menu has RX interrupt disabled */
+	while (!(USART2->SR & USART_SR_RXNE)) {
+		HAL_Delay(10);
+	}
+	/* read and discard the character so subsequent menu loop doesn't see it */
+	(void)USART2->DR;
 }
 
-/* Try to read an fw_header_t from flash at `addr`. Returns true if header looks valid. */
+//--------------------------------------------------------------------------------------------
+
 static bool read_fw_header_from_flash(uint32_t addr, fw_header_t *out)
 {
 	if (out == NULL) return false;
 
 	fw_header_t *p = (fw_header_t *)addr;
 
-	/* Basic validity checks: not erased and size within slot limits */
 	if (p->fw_size == 0xFFFFFFFFu || p->fw_version == 0xFFFFFFFFu) {
 		return false;
 	}
 
-	/* Check fw_size against known slots (allow either slot size) */
 	if (p->fw_size == 0 || p->fw_size > PRIMARY_SLOT_SIZE) {
-		/* too big to be valid for either slot */
 		return false;
 	}
 
@@ -528,9 +538,9 @@ static bool read_fw_header_from_flash(uint32_t addr, fw_header_t *out)
 void bootloader_USART2_callback(uint8_t data ){
 
 	//fill buffer until we have enough bytes to asseble a frame
-	if(bytes_received_count <= sizeof(frame_format_t)){
+	if(bytes_received_count < FRAME_SIZE){
 		bytes_buff[bytes_received_count++] = data;
-		if(bytes_received_count == sizeof(frame_format_t)){
+		if(bytes_received_count == FRAME_SIZE){
 			bytes_received_count = 0;
 			parse = true ;
 		}
@@ -556,7 +566,7 @@ static bool parse_frame(void)
 		if (receivedFrame.start_of_frame == BL_START_OF_FRAME && receivedFrame.end_of_frame == BL_END_OF_FRAME)
 		{
 			//CRC checking
-			uint32_t calc_crc = HAL_CRC_Calculate(&hcrc, (uint32_t*)receivedFrame.payload, PAYLOAD_LEN/4);
+			uint32_t calc_crc = HAL_CRC_Calculate(&hcrc, (uint32_t*)receivedFrame.payload, receivedFrame.payload_len/4);
 			if (calc_crc != receivedFrame.crc32) {
 				sendFrame(&nackFrame);
 				return false; // corrupted frame
