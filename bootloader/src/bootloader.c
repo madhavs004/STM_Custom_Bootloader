@@ -1,5 +1,7 @@
 #include "bootloader.h"
 #include <string.h>
+#include <stdarg.h>
+#include <stdio.h>
 
 /* Slot layout: primary on sector 5 (0x08020000), secondary on sector 7 (0x08060000)
 	Each of sector 5/6/7 is 128KB on STM32F411/STM32F4 series used here. */
@@ -10,6 +12,8 @@
 #define USER_APPLICATION ((PRIMARY_APP_ADDRESS) + 4)
 
 uint32_t start_address = PRIMARY_APP_ADDRESS; /* default write pointer (primary) */
+/* base address of the selected app slot (used for jumping) */
+uint32_t app_base_address = PRIMARY_APP_ADDRESS;
 #define CONFIG_FLASH_SECTOR   FLASH_SECTOR_4
 #define CONFIG_FLASH_ADDRESS  0x08010000
 
@@ -23,7 +27,9 @@ frame_format_t ackFrame;
 frame_format_t nackFrame;
 frame_format_t (*bootloader_state_functions[3])(void);
 fw_header_t fw_header;  // Global struct to store firmware info from BL_HEADER
-extern CRC_HandleTypeDef hcrc;
+
+/* If true, the bootloader is waiting for an upload after user selected slot */
+volatile bool upload_mode = false;
 
 
 
@@ -46,9 +52,8 @@ void erase_sectors_for_user_app(uint32_t app_start_address, uint32_t app_size);
 uint32_t get_sector(uint32_t address);
 frame_format_t updating_state_func(void);
 static void write_payload(void);
-static void reset_received_frame(void);
 void erase_sector(void);
-void finalizeFrameCRC(frame_format_t *frame);
+// CRC removed: no finalizeFrameCRC prototype
 
 /* Menu helpers */
 static void show_boot_menu(uint32_t timeout_ms);
@@ -64,20 +69,38 @@ static bool read_fw_header_from_flash(uint32_t addr, fw_header_t *out);
 void bootloader_main(void){
 	bootloaderInit();
 
-	/* Show boot menu for 5 seconds before enabling UART RX handling */
-	show_boot_menu(5000);
+	/* Show boot menu for 20 seconds before enabling UART RX handling */
+	show_boot_menu(20000);
+
+	/* If the menu set upload_mode (user chose option 3/4) then enable RX and
+	   process the bootloader state machine until upload completes. This prevents
+	   the auto-boot timer from firing immediately after the menu exits. */
+	if (upload_mode) {
+		USART2->CR1 |= USART_CR1_RXNEIE;
+		bootloader_state_functions[STATE_IDLE] = idle_state_func;
+		bootloader_state_functions[STATE_UPDATING]= updating_state_func;
+		/* process states until upload_mode cleared by BL_UPDATE_DONE handler */
+		while (upload_mode) {
+			(*bootloader_state_functions[bootloader_current_state])();
+			HAL_Delay(10);
+		}
+		/* once upload completes, BL_UPDATE_DONE handler will have jumped to app */
+		/* fall through if we ever return */
+	}
 
 	/* enable UART RX interrupt for normal bootloader operation */
 	USART2->CR1 |= USART_CR1_RXNEIE;
 
 	uint32_t curr_time = HAL_GetTick();    //current timestamp
 	bootloader_state_functions[STATE_IDLE] = idle_state_func;
-	// bootloader_state_functions[STATE_START_UPDATE] = start_update_state_func;
 	bootloader_state_functions[STATE_UPDATING]= updating_state_func;
 
 	while(1){
 		(*bootloader_state_functions[bootloader_current_state])();
-		if(((HAL_GetTick()- curr_time) > 5000) && (bootloader_current_state == STATE_IDLE)){
+		/* only auto-boot if we are NOT in upload mode (i.e. user didn't select upload target)
+		   when upload_mode is true we keep listening for BL_START_UPDATE / payloads */
+		if(((HAL_GetTick()- curr_time) > 5000) && (bootloader_current_state == STATE_IDLE) && (!upload_mode)){
+			print("launching user app...\r\n");
 			jump_to_user_app();
 		}
 	}
@@ -114,9 +137,7 @@ void bootloaderInit(void)
 //-------------------------------------------------------------------
 
 
-void finalizeFrameCRC(frame_format_t *frame){
-	frame->crc32 = HAL_CRC_Calculate(&hcrc,   (uint32_t*)frame->payload, frame->payload_len / 4);
-}
+// CRC removed: no finalizeFrameCRC function
 //-------------------------------------------------------------------
 
 frame_format_t idle_state_func(void)
@@ -172,11 +193,13 @@ frame_format_t updating_state_func(void)
 			sendFrame(&ackFrame);
 			break;
 
-        case BL_UPDATE_DONE:
+		case BL_UPDATE_DONE:
 
-            sendFrame(&ackFrame);
-            jump_to_user_app();    //immediately jump to user app. after update is complete hehe
-            break;
+			sendFrame(&ackFrame);
+			/* clear upload mode and boot into the new firmware */
+			upload_mode = false;
+			jump_to_user_app();    // immediately jump to user app after update is complete
+			break;
 
         case BL_HEADER:
 
@@ -248,8 +271,28 @@ static void set_bl_state(bootloader_state state){
 //---------------------------------------------------------------------------------------------
 
 static void jump_to_user_app(void){
-	void (* user_app_reset_handler)(void) = (void *)(*(uint32_t*) USER_APPLICATION);
-	user_app_reset_handler();
+	/* Use the selected application base address (app_base_address) */
+	uint32_t app_addr = app_base_address;
+	uint32_t appStack = *((uint32_t*)app_addr);
+	uint32_t appResetHandler = *((uint32_t*)(app_addr + 4));
+
+	/* Deinit used peripherals */
+	HAL_UART_DeInit(&huart2);
+	// HAL_CRC_DeInit(&hcrc); // CRC peripheral removed from bootloader flow when CRC verification is disabled
+	HAL_DeInit();
+
+	/* Disable interrupts */
+	__disable_irq();
+
+	/* Set vector table to application's base */
+	SCB->VTOR = app_addr;
+
+	/* Set MSP to application's stack pointer */
+	__set_MSP(appStack);
+
+	/* Jump to application's reset handler */
+	void (*resetHandler)(void) = (void (*)(void))appResetHandler;
+	resetHandler();
 }
 
 //---------------------------------------------------------------------------------------------
@@ -260,7 +303,7 @@ static void print(char *msg, ...)
 	va_list args;
 	va_start(args, msg);
 	vsprintf(buff, msg, args);
-
+	va_end(args);
 	for (int i = 0; i < strlen(buff); i++)
 	{
 		USART2->DR = buff[i];
@@ -315,9 +358,10 @@ uint32_t get_sector(uint32_t address)
 
 void erase_sectors_for_user_app(uint32_t app_start_address, uint32_t app_size)
 {
-    uint32_t app_end_address = app_start_address + app_size;
-    uint32_t first_sector = get_sector(app_start_address);
-    uint32_t last_sector  = get_sector(app_end_address);
+	if (app_size == 0) return;
+	uint32_t app_end_address = app_start_address + app_size - 1; /* inclusive end */
+	uint32_t first_sector = get_sector(app_start_address);
+	uint32_t last_sector  = get_sector(app_end_address);
     uint32_t sector_error = 0;
 
     HAL_FLASH_Unlock();
@@ -408,10 +452,9 @@ static void uart_send_data(uint8_t *data, uint16_t len){
 
 //Send the frame thru UART
 static void sendFrame(frame_format_t *frame){
-	uint8_t * temp = NULL;
-	temp = (uint8_t *)frame;
-	finalizeFrameCRC(frame);
-	uart_send_data(temp, sizeof(frame));
+	uint8_t * temp = (uint8_t *)frame;
+	/* send full frame bytes */
+	uart_send_data(temp, sizeof(frame_format_t));
 }
 
 //--------------------------------------------------------------------------------------------
@@ -419,19 +462,23 @@ static void sendFrame(frame_format_t *frame){
 static void show_boot_menu(uint32_t timeout_ms)
 {
 	uint32_t start = HAL_GetTick();
-
 	/* Disable RXNE interrupt so menu input won't be pulled into the frame buffer */
 	USART2->CR1 &= ~USART_CR1_RXNEIE;
 
-	print("\r\n--- Bootloader Menu (%lu ms) ---\r\n", timeout_ms);
-	print("1: Primary firmware (press 1 to show info)\r\n");
-	print("2: Secondary firmware (press 2 to show info)\r\n");
-	print("3: Select primary slot as upload target\r\n");
-	print("4: Select secondary slot as upload target\r\n");
-	print("Press any other key to continue immediately.\r\n\r\n");
+	bool menu_printed = false;
 
 	while ((HAL_GetTick() - start) < timeout_ms)
 	{
+		/* print the menu once when entering or after a restart */
+		if (!menu_printed) {
+			print("\r\n--- Bootloader Menu (%lu ms) ---\r\n", timeout_ms);
+			print("1: Primary firmware (press 1 to show info)\r\n");
+			print("2: Secondary firmware (press 2 to show info)\r\n");
+			print("3: Select primary slot as upload target\r\n");
+			print("4: Select secondary slot as upload target\r\n");
+			print("Press any other key to continue immediately.\r\n\r\n");
+			menu_printed = true;
+		}
 		if (USART2->SR & USART_SR_RXNE)
 		{
 			uint8_t c = (uint8_t)(USART2->DR & 0xFF);
@@ -440,21 +487,27 @@ static void show_boot_menu(uint32_t timeout_ms)
 				display_slot_info((uint8_t)(c - '0'));
 				/* restart the menu timer after returning from info view */
 				start = HAL_GetTick();
+				menu_printed = false;
 			}
 			else if (c == '3' || c == '4')
 			{
-				/* set upload target */
+				/* set upload target and enter upload mode */
+				upload_mode = true;
 				if (c == '3') {
 					start_address = PRIMARY_APP_ADDRESS;
+					app_base_address = PRIMARY_APP_ADDRESS;
 					memset(&fw_header, 0xFF, sizeof(fw_header));
-					print("Upload target set to PRIMARY (0x%08lX). Send BL_START_UPDATE to begin.\r\n", start_address);
+					print("Upload target set to PRIMARY (0x%08lX).\r\n", start_address);
 				} else {
 					start_address = SECONDARY_APP_ADDRESS;
+					app_base_address = SECONDARY_APP_ADDRESS;
 					memset(&fw_header, 0xFF, sizeof(fw_header));
-					print("Upload target set to SECONDARY (0x%08lX). Send BL_START_UPDATE to begin.\r\n", start_address);
+					print("Upload target set to SECONDARY (0x%08lX).\r\n", start_address);
 				}
-				/* restart the menu timer after setting upload target and continue menu */
-				start = HAL_GetTick();
+				print("Please upload firmware using the companion GUI \r\n");
+				/* re-enable RX now so the bootloader can accept frames immediately */
+				USART2->CR1 |= USART_CR1_RXNEIE;
+				break;
 			}
 			else
 			{
@@ -464,10 +517,13 @@ static void show_boot_menu(uint32_t timeout_ms)
 		HAL_Delay(10);
 	}
 
-	print("Exiting boot menu\r\n\r\n");
-
-	/* Re-enable RXNE interrupt for normal bootloader operation */
-	USART2->CR1 |= USART_CR1_RXNEIE;
+	if (!upload_mode) {
+		print("Exiting boot menu...\r\n\r\n");
+		/* Re-enable RXNE interrupt for normal bootloader operation */
+		USART2->CR1 |= USART_CR1_RXNEIE;
+	} else {
+		print("Upload mode active - listening for update frames...\r\n");
+	}
 }
 
 //--------------------------------------------------------------------------------------------
@@ -523,7 +579,9 @@ static bool read_fw_header_from_flash(uint32_t addr, fw_header_t *out)
 		return false;
 	}
 
-	if (p->fw_size == 0 || p->fw_size > PRIMARY_SLOT_SIZE) {
+	/* Determine slot max size based on addr parameter */
+	uint32_t slot_max = (addr == PRIMARY_APP_ADDRESS) ? PRIMARY_SLOT_SIZE : SECONDARY_SLOT_SIZE;
+	if (p->fw_size == 0 || p->fw_size > slot_max) {
 		return false;
 	}
 
@@ -566,16 +624,29 @@ static bool parse_frame(void)
 		if (receivedFrame.start_of_frame == BL_START_OF_FRAME && receivedFrame.end_of_frame == BL_END_OF_FRAME)
 		{
 			//CRC checking
-			uint32_t calc_crc = HAL_CRC_Calculate(&hcrc, (uint32_t*)receivedFrame.payload, receivedFrame.payload_len/4);
-			if (calc_crc != receivedFrame.crc32) {
+			// uint32_t calc_crc = HAL_CRC_Calculate(&hcrc, (uint32_t*)receivedFrame.payload, receivedFrame.payload_len/4);
+			// if (calc_crc != receivedFrame.crc32) {
+			// 	sendFrame(&nackFrame);
+			// 	return false; // corrupted frame
+			// }
+			if (receivedFrame.payload_len > PAYLOAD_LEN) {
+        	sendFrame(&nackFrame);
+        	return false;}
+
+			/* CRC removed: only validate payload length fits protocol */
+			if (receivedFrame.payload_len > PAYLOAD_LEN) {
 				sendFrame(&nackFrame);
-				return false; // corrupted frame
+				return false;
 			}
+
 			return true;
 		}
 	}
 	return false;
 }
+
+
+
 
 
 
