@@ -198,6 +198,7 @@ frame_format_t updating_state_func(void)
 			sendFrame(&ackFrame);
 			/* clear upload mode and boot into the new firmware */
 			upload_mode = false;
+			print("launching user app...\r\n");
 			jump_to_user_app();    // immediately jump to user app after update is complete
 			break;
 
