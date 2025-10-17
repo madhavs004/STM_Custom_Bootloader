@@ -277,6 +277,21 @@ static void jump_to_user_app(void){
 	uint32_t appStack = *((uint32_t*)app_addr);
 	uint32_t appResetHandler = *((uint32_t*)(app_addr + 4));
 
+	// --- ADD THIS DIAGNOSTIC BLOCK ---
+    print("Read from 0x%08lX: MSP=0x%08lX, ResetHandler=0x%08lX\r\n", app_addr, appStack, appResetHandler);
+
+    // Sanity check
+    if (appStack < 0x20000000 || appStack > 0x20020000) {
+        print("ERROR: Invalid Stack Pointer read from app! Halting.\r\n");
+        return; // Don't jump
+    }
+    if (appResetHandler < PRIMARY_APP_ADDRESS || appResetHandler > (PRIMARY_APP_ADDRESS + PRIMARY_SLOT_SIZE)) {
+        print("ERROR: Invalid Reset Handler address! Halting.\r\n");
+        return; // Don't jump
+    }
+    // --- END OF DIAGNOSTIC BLOCK ---
+
+
 	/* Deinit used peripherals */
 	HAL_UART_DeInit(&huart2);
 	// HAL_CRC_DeInit(&hcrc); // CRC peripheral removed from bootloader flow when CRC verification is disabled
@@ -293,6 +308,7 @@ static void jump_to_user_app(void){
 
 	/* Jump to application's reset handler */
 	void (*resetHandler)(void) = (void (*)(void))appResetHandler;
+	print("Going to run reset handler...\r\n");
 	resetHandler();
 }
 
