@@ -49,10 +49,31 @@ typedef struct __attribute__((packed , aligned(4)))
     uint16_t reserved;         // Padding / reserved for future use
 } bootloader_config_t;
 
-typedef struct {
-    uint32_t fw_size;     // Total firmware size in bytes
+/* Firmware header — placed at the very start of each application slot.
+ * The CRC32 covers the image bytes that follow the header (i.e., the code).
+ * magic must equal FW_HEADER_MAGIC for the header to be considered valid. */
+#define FW_HEADER_MAGIC  0xDEADC0DEu
+
+typedef struct __attribute__((packed)) {
+    uint32_t magic;       // Must be FW_HEADER_MAGIC
+    uint32_t fw_size;     // Total firmware size in bytes (excluding header)
+    uint32_t crc32;       // CRC32 of the firmware image (excluding header)
     uint32_t fw_version;  // Firmware version number
 } fw_header_t;
+
+/* Boot state persisted in flash (CONFIG_FLASH_SECTOR).
+ * Controls the A/B rollback mechanism. */
+#define BOOT_STATE_MAGIC 0xB007B007u
+#define MAX_BOOT_ATTEMPTS 3u
+
+typedef struct __attribute__((packed, aligned(4))) {
+    uint32_t magic;           // Must be BOOT_STATE_MAGIC
+    uint8_t  active_slot;     // 0=primary, 1=secondary — last confirmed good slot
+    uint8_t  pending_slot;    // 0=primary, 1=secondary, 0xFF=none pending
+    uint8_t  boot_attempt;    // Incremented before each pending-slot boot
+    uint8_t  image_confirmed; // Set to 1 by application after successful boot
+    uint32_t reserved;        // Future use
+} boot_state_t;
 
 //states
 typedef enum bootloader_state{

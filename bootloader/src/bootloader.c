@@ -3,8 +3,16 @@
 #include <stdarg.h>
 #include <stdio.h>
 
-/* Slot layout: primary on sector 5 (0x08020000), secondary on sector 7 (0x08060000)
-	Each of sector 5/6/7 is 128KB on STM32F411/STM32F4 series used here. */
+/* Flash layout (STM32F411CEU, 512 KB total):
+ *   Sector 0 (16 KB, 0x08000000) \u2500 Bootloader
+ *   Sector 1 (16 KB, 0x08004000) \u2500 Bootloader (cont.)
+ *   Sector 2 (16 KB, 0x08008000) \u2500 Unused / reserve
+ *   Sector 3 (16 KB, 0x0800C000) \u2500 Unused / reserve
+ *   Sector 4 (64 KB, 0x08010000) \u2500 Config / boot_state  (CONFIG_FLASH_SECTOR)
+ *   Sector 5 (128 KB, 0x08020000) \u2500 Primary slot  (start)
+ *   Sector 6 (128 KB, 0x08040000) \u2500 Primary slot  (end)   = 256 KB total
+ *   Sector 7 (128 KB, 0x08060000) \u2500 Secondary slot        = 128 KB total
+ */
 #define PRIMARY_APP_ADDRESS   0x08020000u
 #define PRIMARY_SLOT_SIZE     (256u * 1024u) /* sectors 5 + 6 = 256KB */
 #define SECONDARY_APP_ADDRESS 0x08060000u
@@ -53,7 +61,11 @@ uint32_t get_sector(uint32_t address);
 frame_format_t updating_state_func(void);
 static void write_payload(void);
 void erase_sector(void);
-// CRC removed: no finalizeFrameCRC prototype
+
+/* Boot-state (rollback) helpers */
+static boot_state_t load_boot_state(void);
+static void save_boot_state(boot_state_t *bs);
+static bool verify_image_crc(uint32_t slot_addr, fw_header_t *hdr);
 
 /* Menu helpers */
 static void show_boot_menu(uint32_t timeout_ms);
@@ -68,6 +80,39 @@ static bool read_fw_header_from_flash(uint32_t addr, fw_header_t *out);
 
 void bootloader_main(void){
 	bootloaderInit();
+
+	/* ---------------------------------------------------------------
+	 * A/B Rollback: load persisted boot state and decide which slot
+	 * to boot. If a pending slot is set, try to boot it (up to
+	 * MAX_BOOT_ATTEMPTS times). If attempts are exhausted, revert to
+	 * the confirmed active slot.
+	 * ------------------------------------------------------------- */
+	boot_state_t bs = load_boot_state();
+
+	if (bs.pending_slot != 0xFF) {
+		/* A new image is pending. Check attempt count. */
+		if (bs.boot_attempt >= MAX_BOOT_ATTEMPTS) {
+			/* Exceeded limit — rollback to active slot */
+			print("[BL] Rollback: pending slot failed after %d attempts, reverting to slot %d\r\n",
+				  MAX_BOOT_ATTEMPTS, bs.active_slot);
+			bs.pending_slot     = 0xFF;
+			bs.boot_attempt     = 0;
+			bs.image_confirmed  = 0;
+			save_boot_state(&bs);
+		} else {
+			/* Increment attempt counter and boot the pending slot */
+			bs.boot_attempt++;
+			save_boot_state(&bs);
+			app_base_address = (bs.pending_slot == 0) ? PRIMARY_APP_ADDRESS : SECONDARY_APP_ADDRESS;
+			print("[BL] Booting pending slot %d (attempt %d/%d)\r\n",
+				  bs.pending_slot, bs.boot_attempt, MAX_BOOT_ATTEMPTS);
+			jump_to_user_app();
+			/* If jump returns, fall through to menu */
+		}
+	} else {
+		/* No pending slot — boot the confirmed active slot */
+		app_base_address = (bs.active_slot == 0) ? PRIMARY_APP_ADDRESS : SECONDARY_APP_ADDRESS;
+	}
 
 	/* Show boot menu for 20 seconds before enabling UART RX handling */
 	show_boot_menu(20000);
@@ -138,6 +183,76 @@ void bootloaderInit(void)
 
 
 // CRC removed: no finalizeFrameCRC function
+
+/* ---------------------------------------------------------------------------
+ * Boot State: Save/Load
+ * The boot_state_t struct is stored in CONFIG_FLASH_SECTOR (Sector 4).
+ * On first boot (magic mismatch) a default state is synthesized: active slot
+ * is primary, no pending slot.
+ * -------------------------------------------------------------------------*/
+static boot_state_t load_boot_state(void)
+{
+    boot_state_t *p = (boot_state_t *)CONFIG_FLASH_ADDRESS;
+    if (p->magic != BOOT_STATE_MAGIC) {
+        /* First boot — return safe defaults, nothing persisted yet */
+        boot_state_t def;
+        def.magic           = BOOT_STATE_MAGIC;
+        def.active_slot     = 0;    /* primary */
+        def.pending_slot    = 0xFF; /* none */
+        def.boot_attempt    = 0;
+        def.image_confirmed = 0;
+        def.reserved        = 0;
+        return def;
+    }
+    return *p;
+}
+
+static void save_boot_state(boot_state_t *bs)
+{
+    bs->magic = BOOT_STATE_MAGIC;
+
+    HAL_FLASH_Unlock();
+
+    FLASH_EraseInitTypeDef erase = {0};
+    uint32_t sector_error = 0;
+    erase.TypeErase    = FLASH_TYPEERASE_SECTORS;
+    erase.Sector       = CONFIG_FLASH_SECTOR;
+    erase.NbSectors    = 1;
+    erase.VoltageRange = FLASH_VOLTAGE_RANGE_3;
+    HAL_FLASHEx_Erase(&erase, &sector_error);
+
+    /* Write boot_state_t word by word */
+    uint32_t *data = (uint32_t *)bs;
+    uint32_t  addr = CONFIG_FLASH_ADDRESS;
+    for (uint32_t i = 0; i < sizeof(boot_state_t) / 4; i++) {
+        HAL_FLASH_Program(FLASH_TYPEPROGRAM_WORD, addr, data[i]);
+        addr += 4;
+    }
+
+    HAL_FLASH_Lock();
+}
+
+/* ---------------------------------------------------------------------------
+ * verify_image_crc
+ * Reads the fw_header_t from slot_addr, then streams the firmware bytes
+ * through the hardware CRC unit and compares against hdr->crc32.
+ * Returns true if the image is intact.
+ * -------------------------------------------------------------------------*/
+static bool verify_image_crc(uint32_t slot_addr, fw_header_t *hdr)
+{
+    if (hdr == NULL || hdr->magic != FW_HEADER_MAGIC) return false;
+    if (hdr->fw_size == 0 || hdr->fw_size > (PRIMARY_SLOT_SIZE)) return false;
+
+    /* Image bytes start immediately after the header */
+    uint32_t image_start = slot_addr + sizeof(fw_header_t);
+    uint32_t word_count  = hdr->fw_size / 4; /* HAL_CRC_Calculate operates on 32-bit words */
+
+    __HAL_CRC_DR_RESET(&hcrc); /* Reset the CRC accumulator */
+    uint32_t computed = HAL_CRC_Calculate(&hcrc, (uint32_t *)image_start, word_count);
+
+    return (computed == hdr->crc32);
+}
+
 //-------------------------------------------------------------------
 
 frame_format_t idle_state_func(void)
@@ -194,13 +309,37 @@ frame_format_t updating_state_func(void)
 			break;
 
 		case BL_UPDATE_DONE:
+		{
+			/* --- Image integrity check before committing --- */
+			fw_header_t *stored_hdr = (fw_header_t *)app_base_address;
+			if (stored_hdr->magic != FW_HEADER_MAGIC) {
+				print("[BL] ERROR: No valid firmware header found after write.\r\n");
+				sendFrame(&nackFrame);
+				erased = false;
+				break;
+			}
+			if (!verify_image_crc(app_base_address, stored_hdr)) {
+				print("[BL] ERROR: Image CRC32 mismatch! Firmware rejected.\r\n");
+				sendFrame(&nackFrame);
+				erased = false;
+				break;
+			}
 
+			/* --- Persist boot state for rollback --- */
+			boot_state_t bs = load_boot_state();
+			uint8_t new_slot = (app_base_address == PRIMARY_APP_ADDRESS) ? 0 : 1;
+			bs.pending_slot    = new_slot;
+			bs.boot_attempt    = 0;
+			bs.image_confirmed = 0;
+			save_boot_state(&bs);
+
+			print("[BL] Image verified OK. Pending slot %d set. Booting...\r\n", new_slot);
 			sendFrame(&ackFrame);
-			/* clear upload mode and boot into the new firmware */
 			upload_mode = false;
-			print("launching user app...\r\n");
-			jump_to_user_app();    // immediately jump to user app after update is complete
+			erased = false;
+			jump_to_user_app();
 			break;
+		}
 
         case BL_HEADER:
 
@@ -277,38 +416,45 @@ static void jump_to_user_app(void){
 	uint32_t appStack = *((uint32_t*)app_addr);
 	uint32_t appResetHandler = *((uint32_t*)(app_addr + 4));
 
-	// --- ADD THIS DIAGNOSTIC BLOCK ---
-    print("Read from 0x%08lX: MSP=0x%08lX, ResetHandler=0x%08lX\r\n", app_addr, appStack, appResetHandler);
+	print("Read from 0x%08lX: MSP=0x%08lX, ResetHandler=0x%08lX\r\n", app_addr, appStack, appResetHandler);
 
-    // Sanity check
-    if (appStack < 0x20000000 || appStack > 0x20020000) {
-        print("ERROR: Invalid Stack Pointer read from app! Halting.\r\n");
-        return; // Don't jump
-    }
-    if (appResetHandler < PRIMARY_APP_ADDRESS || appResetHandler > (PRIMARY_APP_ADDRESS + PRIMARY_SLOT_SIZE)) {
-        print("ERROR: Invalid Reset Handler address! Halting.\r\n");
-        return; // Don't jump
-    }
-    // --- END OF DIAGNOSTIC BLOCK ---
+	/* Validate MSP is within SRAM bounds (128 KB SRAM: 0x20000000–0x20020000) */
+	if (appStack < 0x20000000 || appStack > 0x20020000) {
+		print("ERROR: Invalid Stack Pointer read from app! Halting.\r\n");
+		return;
+	}
 
+	/* M1 FIX: Validate Reset Handler against the slot containing app_base_address,
+	 * not hardcoded PRIMARY range. Secondary firmware's vectors live in sector 7. */
+	uint32_t slot_start = app_addr;
+	uint32_t slot_size  = (app_addr == PRIMARY_APP_ADDRESS) ? PRIMARY_SLOT_SIZE : SECONDARY_SLOT_SIZE;
+	if (appResetHandler < slot_start || appResetHandler >= (slot_start + slot_size)) {
+		print("ERROR: Reset Handler 0x%08lX outside slot [0x%08lX, 0x%08lX). Halting.\r\n",
+		      appResetHandler, slot_start, slot_start + slot_size);
+		return;
+	}
 
-	/* Deinit used peripherals */
+	/* Deinit used peripherals before disabling interrupts */
 	HAL_UART_DeInit(&huart2);
-	// HAL_CRC_DeInit(&hcrc); // CRC peripheral removed from bootloader flow when CRC verification is disabled
+	HAL_CRC_DeInit(&hcrc);
 	HAL_DeInit();
 
-	/* Disable interrupts */
+	/* M2 FIX: Stop SysTick BEFORE disabling IRQs to prevent it firing into
+	 * an uninitialized application vector table between VTOR reassignment
+	 * and the application's own SysTick setup. */
+	SysTick->CTRL = 0;
+
+	/* Disable all interrupts */
 	__disable_irq();
 
-	/* Set vector table to application's base */
+	/* Relocate vector table to application */
 	SCB->VTOR = app_addr;
 
-	/* Set MSP to application's stack pointer */
+	/* Load application stack pointer */
 	__set_MSP(appStack);
 
-	/* Jump to application's reset handler */
+	/* Jump to application reset handler */
 	void (*resetHandler)(void) = (void (*)(void))appResetHandler;
-	print("Going to run reset handler...\r\n");
 	resetHandler();
 }
 
@@ -640,17 +786,18 @@ static bool parse_frame(void)
 		// the type of frame we get will dictate what the next state should be
 		if (receivedFrame.start_of_frame == BL_START_OF_FRAME && receivedFrame.end_of_frame == BL_END_OF_FRAME)
 		{
-			//CRC checking
-			// uint32_t calc_crc = HAL_CRC_Calculate(&hcrc, (uint32_t*)receivedFrame.payload, receivedFrame.payload_len/4);
-			// if (calc_crc != receivedFrame.crc32) {
-			// 	sendFrame(&nackFrame);
-			// 	return false; // corrupted frame
-			// }
-			if (receivedFrame.payload_len > PAYLOAD_LEN) {
-        	sendFrame(&nackFrame);
-        	return false;}
+			/* M3: Per-packet CRC32 check using hardware CRC peripheral.
+			 * The STM32F4 CRC unit computes CRC32/MPEG-2 over the 16-byte payload.
+			 * The host GUI must compute the same CRC and embed it in frame.crc32. */
+			__HAL_CRC_DR_RESET(&hcrc);
+			uint32_t calc_crc = HAL_CRC_Calculate(&hcrc,
+												  (uint32_t*)receivedFrame.payload,
+												  receivedFrame.payload_len / 4);
+			if (calc_crc != receivedFrame.crc32) {
+				sendFrame(&nackFrame);
+				return false; /* corrupted frame — host must retransmit */
+			}
 
-			/* CRC removed: only validate payload length fits protocol */
 			if (receivedFrame.payload_len > PAYLOAD_LEN) {
 				sendFrame(&nackFrame);
 				return false;

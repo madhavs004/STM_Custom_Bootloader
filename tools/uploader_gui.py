@@ -42,18 +42,56 @@ FRAME_SIZE = struct.calcsize(FRAME_STRUCT)
 import binascii
 
 
-# CRC removed: no CRC calculations
+# -----------------------------------------------------------
+# CRC32 compatible with STM32F4 hardware CRC peripheral
+#
+# The STM32F4 CRC unit computes CRC32/MPEG-2:
+#   Poly=0x04C11DB7, Init=0xFFFFFFFF, RefIn=False, RefOut=False, XorOut=0x00000000
+# Python's zlib.crc32 uses CRC32/ISO-HDLC (RefIn=True, RefOut=True)
+# so we cannot use it directly. We must use a software implementation.
+# -----------------------------------------------------------
+
+def _reflect32(v):
+    result = 0
+    for _ in range(32):
+        result = (result << 1) | (v & 1)
+        v >>= 1
+    return result & 0xFFFFFFFF
+
+
+def stm32_crc32(data_bytes):
+    """Compute CRC32/MPEG-2 as the STM32F4 hardware CRC unit does.
+
+    The peripheral operates on 32-bit words in big-endian order.
+    data_bytes must be a multiple of 4 bytes.
+    """
+    poly = 0x04C11DB7
+    crc  = 0xFFFFFFFF
+    # Process 4 bytes at a time (word-by-word, big-endian)
+    for i in range(0, len(data_bytes), 4):
+        word = struct.unpack('>I', data_bytes[i:i+4])[0]
+        crc ^= word
+        for _ in range(32):
+            if crc & 0x80000000:
+                crc = ((crc << 1) ^ poly) & 0xFFFFFFFF
+            else:
+                crc = (crc << 1) & 0xFFFFFFFF
+    return crc
+
+
+# Firmware header magic — must match FW_HEADER_MAGIC in frames.h
+FW_HEADER_MAGIC = 0xDEADC0DE
+FW_HEADER_STRUCT = '<I I I I'   # magic, fw_size, crc32, fw_version
+FW_HEADER_SIZE   = struct.calcsize(FW_HEADER_STRUCT)  # 16 bytes
 
 
 def make_frame(frame_id, payload_bytes):
-    """Build a frame compatible with your STM32 bootloader"""
-    # enforce max payload length
+    """Build a 34-byte frame with per-packet CRC32 (STM32 MPEG-2 variant)."""
     payload_bytes = payload_bytes[:PAYLOAD_LEN]
-    # CRC is disabled: set CRC to 0
-    crc = 0
-    # pad payload to PAYLOAD_LEN (16 bytes)
+    # Pad payload to exactly PAYLOAD_LEN bytes
     payload = payload_bytes.ljust(PAYLOAD_LEN, b'\xFF')
-    # pack frame
+    # Compute CRC over the 16-byte payload (4 words)
+    crc = stm32_crc32(payload)
     return struct.pack(FRAME_STRUCT, BL_START_OF_FRAME, frame_id, len(payload_bytes), payload, crc, BL_END_OF_FRAME)
 
 
@@ -190,14 +228,31 @@ class UploaderGUI(tk.Tk):
     def upload_worker(self, filepath, port, baud, version):
         try:
             with open(filepath, 'rb') as f:
-                data = f.read()
+                raw_image = f.read()
         except Exception as e:
             self.log_msg('Failed to open file: %s' % e)
             self.upload_btn.configure(state=tk.NORMAL)
             return
 
-        fw_size = len(data)
-        self.log_msg('Firmware size: %d bytes, version: 0x%08X' % (fw_size, version))
+        # --- Prepend firmware header (fw_header_t) ---
+        # The image CRC32 is computed over the raw firmware bytes (not including header)
+        # Pad image to a multiple of 4 bytes (required by STM32 CRC hardware)
+        padded_image = raw_image
+        if len(padded_image) % 4 != 0:
+            padded_image += b'\xFF' * (4 - len(padded_image) % 4)
+
+        image_crc = stm32_crc32(padded_image)
+        fw_size   = len(padded_image)
+
+        # Build fw_header_t:  magic | fw_size | crc32 | fw_version
+        header_bytes = struct.pack(FW_HEADER_STRUCT, FW_HEADER_MAGIC, fw_size, image_crc, version)
+
+        # Full data to upload = header + image
+        data = header_bytes + padded_image
+
+        self.log_msg('Firmware: raw=%d bytes, padded=%d bytes, version=0x%08X' % (len(raw_image), fw_size, version))
+        self.log_msg('Image CRC32 (STM32/MPEG-2): 0x%08X' % image_crc)
+        self.log_msg('Header prepended (%d bytes). Total upload size: %d bytes' % (FW_HEADER_SIZE, len(data)))
 
         try:
             ser = serial.Serial(port, baud, timeout=0.5)
@@ -272,11 +327,11 @@ class UploaderGUI(tk.Tk):
                 self.log_msg('Exception while waiting for ack: %s' % e)
                 return False, None
 
-        # Send BL_HEADER
+        # Send BL_HEADER — contains fw_size and version for erase calculation
+        # Pack: fw_size (4) + fw_version (4) = 8 bytes, fits in 16-byte payload
         header_payload = struct.pack('<I I', fw_size, version)
-    # CRC disabled: header CRC field set to 0
         frame = make_frame(BL_HEADER, header_payload)
-        self.log_msg('Sending BL_HEADER...')
+        self.log_msg('Sending BL_HEADER (fw_size=%d, version=0x%08X)...' % (fw_size, version))
         ok, fid = send_and_wait_ack(frame)
         self.log_msg('Header send result: %s, resp id=%s' % (ok, hex(fid) if fid else str(fid)))
         if not ok:
@@ -286,7 +341,6 @@ class UploaderGUI(tk.Tk):
             return
 
         # Send BL_START_UPDATE
-    # CRC disabled: start update CRC field set to 0
         start_frame = make_frame(BL_START_UPDATE, b'')
         self.log_msg('Sending BL_START_UPDATE...')
         ok, fid = send_and_wait_ack(start_frame)

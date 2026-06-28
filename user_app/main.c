@@ -8,6 +8,70 @@
  */
 
 #include "stm32f4xx_hal.h"
+#include <string.h>
+
+/*
+ * Boot confirmation stub.
+ *
+ * After the bootloader boots a pending (newly updated) image, it sets
+ * boot_state.image_confirmed = 0 and increments boot_attempt on each boot.
+ * If boot_attempt reaches MAX_BOOT_ATTEMPTS (3) without confirmation,
+ * the bootloader rolls back to the previous slot.
+ *
+ * The application MUST call boot_confirm() early in startup — after its
+ * own self-test — to inform the bootloader that the new firmware is healthy.
+ *
+ * CONFIG_FLASH_ADDRESS must match the bootloader's CONFIG_FLASH_ADDRESS (0x08010000).
+ */
+#define BOOT_STATE_MAGIC     0xB007B007u
+#define CONFIG_FLASH_ADDRESS 0x08010000u
+#define CONFIG_FLASH_SECTOR  FLASH_SECTOR_4
+
+typedef struct __attribute__((packed, aligned(4))) {
+    uint32_t magic;
+    uint8_t  active_slot;
+    uint8_t  pending_slot;
+    uint8_t  boot_attempt;
+    uint8_t  image_confirmed;
+    uint32_t reserved;
+} boot_state_t;
+
+static void boot_confirm(void)
+{
+    boot_state_t *p = (boot_state_t *)CONFIG_FLASH_ADDRESS;
+
+    /* Only act if a valid boot_state_t is present and not yet confirmed */
+    if (p->magic != BOOT_STATE_MAGIC || p->image_confirmed == 1) {
+        return;
+    }
+
+    /* Read current state into RAM */
+    boot_state_t bs = *p;
+    bs.image_confirmed = 1;         /* mark as healthy */
+    bs.active_slot     = bs.pending_slot; /* promote pending to active */
+    bs.pending_slot    = 0xFF;      /* clear pending */
+    bs.boot_attempt    = 0;
+
+    /* Re-write the config sector with the updated state */
+    HAL_FLASH_Unlock();
+
+    FLASH_EraseInitTypeDef erase = {0};
+    uint32_t sector_error = 0;
+    erase.TypeErase    = FLASH_TYPEERASE_SECTORS;
+    erase.Sector       = CONFIG_FLASH_SECTOR;
+    erase.NbSectors    = 1;
+    erase.VoltageRange = FLASH_VOLTAGE_RANGE_3;
+    HAL_FLASHEx_Erase(&erase, &sector_error);
+
+    uint32_t *data = (uint32_t *)&bs;
+    uint32_t  addr = CONFIG_FLASH_ADDRESS;
+    for (uint32_t i = 0; i < sizeof(boot_state_t) / 4; i++) {
+        HAL_FLASH_Program(FLASH_TYPEPROGRAM_WORD, addr, data[i]);
+        addr += 4;
+    }
+
+    HAL_FLASH_Lock();
+}
 
 UART_HandleTypeDef huart2;
 
@@ -21,6 +85,14 @@ int main(void)
     SystemClock_Config();
     MX_GPIO_Init();
     MX_USART2_UART_Init();
+
+    /*
+     * BOOT CONFIRMATION — must be called early, after peripheral init.
+     * Tells the bootloader this firmware booted successfully.
+     * If this is never called and the device resets 3 times, the bootloader
+     * will automatically roll back to the previous firmware slot.
+     */
+    boot_confirm();
 
     const char *msg = "Hello World from user app!\r\n";
 
